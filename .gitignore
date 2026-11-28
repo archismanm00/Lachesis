@@ -1,0 +1,5 @@
+data/*/*.json.gz
+
+__pycache__/
+
+.venv/
