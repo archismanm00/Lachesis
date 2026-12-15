@@ -1,0 +1,931 @@
+ECE516 FINAL PROJECT - PROJECT AUDIT
+Generated: 12/06/2026 17:57:02
+
+==================================================
+GIT STATUS
+==================================================
+## main...origin/main
+?? .dockerignore
+?? Dockerfile
+?? PROJECT_AUDIT.txt
+?? docker-compose.yml
+
+
+==================================================
+RECENT COMMITS
+==================================================
+26373ec added queries for spark rdd, sql, and mapreduce
+
+
+==================================================
+GITIGNORE
+==================================================
+data/*/*.json.gz
+
+__pycache__/
+
+.venv/
+
+
+==================================================
+ROOT FILES
+==================================================
+
+Name               Mode   Length
+----               ----   ------
+.git               d--h--       
+.venv              d-----       
+data               d-----       
+MapReduce          d-----       
+spark_rdd          d-----       
+spark_sql          d-----       
+.dockerignore      -a---- 114   
+.gitignore         -a---- 42    
+docker-compose.yml -a---- 411   
+Dockerfile         -a---- 1026  
+PROJECT_AUDIT.txt  -a---- 753   
+README.md          -a---- 764   
+requirements.txt   -a---- 30    
+
+
+
+
+==================================================
+PYTHON SOURCE FILES
+==================================================
+
+--- E:\ECE516\ece516-final-proj\data\preprocessing.py ---
+import gzip
+import json
+from pathlib import Path
+
+path = Path(__file__).parent / 'hourly/2015-01-01-15.json.gz'
+
+n = 0
+with gzip.open(path, 'rt') as f:
+    for line in f:
+        event = json.loads(line)
+        n += 1
+
+print(f"Number of events: {n}")
+
+--- E:\ECE516\ece516-final-proj\MapReduce\config.py ---
+from pathlib import Path
+
+DATA_DIR = Path(__file__).resolve().parent.parent / 'data'
+GRANULARITIES = ('hourly', 'daily', 'weekly')
+
+
+def input_files(granularity):
+    if granularity not in GRANULARITIES:
+        raise ValueError(f'granularity must be one of {GRANULARITIES}')
+    return sorted(str(p) for p in (DATA_DIR / granularity).glob('*.json.gz'))
+
+--- E:\ECE516\ece516-final-proj\MapReduce\run_query.py ---
+"""Run a MapReduce query over one data/ granularity folder.
+
+Usage: python MapReduce/run_query.py event_type_counts --granularity daily/hourly/weekly --runner inline/local/hadoop
+       python MapReduce/run_query.py top_repos --top-k 10
+       python MapReduce/run_query.py star_fork_ratio --min-activity 5
+
+"""
+import argparse
+import sys
+
+from config import GRANULARITIES, input_files
+from queries.event_type_counts import EventTypeCounts
+from queries.top_repos import TopRepos
+from queries.star_fork_ratio import StarForkRatio
+
+QUERIES = {
+    'event_type_counts': EventTypeCounts,
+    'top_repos': TopRepos,
+    'star_fork_ratio': StarForkRatio,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('query', choices=QUERIES)
+    parser.add_argument('--granularity', choices=GRANULARITIES, default='hourly', help='choose: hourly, daily, weekly')
+    parser.add_argument('--runner', default='inline', help='mrjob runner: inline, local, hadoop, ...')
+    args, job_args = parser.parse_known_args()
+
+    files = input_files(args.granularity)
+    if not files:
+        sys.exit(f'No .json.gz files found in data/{args.granularity}/')
+
+    job = QUERIES[args.query](args=['-r', args.runner, *job_args, *files])
+    with job.make_runner() as runner:
+        runner.run()
+        results = list(job.parse_output(runner.cat_output()))
+
+    for key, value in sorted(results, key=lambda kv: kv[1], reverse=True):
+        print(f'{key}\t{value}')
+
+
+if __name__ == '__main__':
+    main()
+
+--- E:\ECE516\ece516-final-proj\MapReduce\queries\event_type_counts.py ---
+"""Count GH Archive events by type (PushEvent, WatchEvent, ForkEvent, ...)."""
+import json
+
+from mrjob.job import MRJob
+
+
+class EventTypeCounts(MRJob):
+
+    def mapper(self, _, line):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            self.increment_counter('errors', 'bad_json', 1)
+            return
+        yield event.get('type', 'UNKNOWN'), 1
+
+    def combiner(self, event_type, counts):
+        yield event_type, sum(counts)
+
+    def reducer(self, event_type, counts):
+        yield event_type, sum(counts)
+
+
+if __name__ == '__main__':
+    EventTypeCounts.run()
+
+--- E:\ECE516\ece516-final-proj\MapReduce\queries\star_fork_ratio.py ---
+"""Rank repos by stars per fork (reduce-side join).
+
+Step 1 builds two separate relations from the event stream:
+    stars(repo, n)  from WatchEvents
+    forks(repo, n)  from ForkEvents
+Each record is tagged with the relation it came from.
+
+Step 2 is the reduce-side join: records from both relations are keyed by
+repo, so the shuffle brings a repo's star row and fork row to the same
+reducer, which combines them. It is an inner join, so a repo needs at least
+one star and one fork (that also avoids dividing by zero forks).
+
+Step 3 keeps the top K repos by stars/fork, as in top_repos.py.
+"""
+import heapq
+import json
+
+from mrjob.job import MRJob
+from mrjob.step import MRStep
+
+RELATIONS = {'WatchEvent': 'stars', 'ForkEvent': 'forks'}
+
+
+class StarForkRatio(MRJob):
+
+    def configure_args(self):
+        super().configure_args()
+        self.add_passthru_arg('--top-k', type=int, default=10)
+        self.add_passthru_arg('--min-activity', type=int, default=3,
+                              help='minimum stars + forks for a repo to be ranked')
+
+    def steps(self):
+        return [
+            MRStep(mapper=self.mapper_tag_events,
+                   combiner=self.sum_counts,
+                   reducer=self.reducer_relation_totals),
+            MRStep(reducer=self.reducer_join),
+            MRStep(combiner=self.local_top_k,
+                   reducer=self.global_top_k),
+        ]
+
+    # Step 1: stars per repo and forks per repo, as two tagged relations
+
+    def mapper_tag_events(self, _, line):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            self.increment_counter('errors', 'bad_json', 1)
+            return
+        relation = RELATIONS.get(event.get('type'))
+        repo = (event.get('repo') or {}).get('name')
+        if relation and repo:
+            yield (relation, repo), 1
+
+    def sum_counts(self, key, counts):
+        yield key, sum(counts)
+
+    def reducer_relation_totals(self, key, counts):
+        relation, repo = key
+        yield repo, (relation, sum(counts))
+
+    # Step 2: reduce-side join on repo name
+
+    def reducer_join(self, repo, tagged_counts):
+        totals = {'stars': 0, 'forks': 0}
+        for relation, count in tagged_counts:
+            totals[relation] = count
+        stars, forks = totals['stars'], totals['forks']
+
+        if stars == 0 or forks == 0:
+            self.increment_counter('join', 'unmatched_repos', 1)
+            return
+        if stars + forks < self.options.min_activity:
+            self.increment_counter('join', 'below_min_activity', 1)
+            return
+        self.increment_counter('join', 'ranked_repos', 1)
+        yield None, (stars / forks, stars, forks, repo)
+
+    # Step 3: global top K by ratio (ties broken by more stars)
+
+    def local_top_k(self, _, rows):
+        for row in heapq.nlargest(self.options.top_k, rows):
+            yield None, row
+
+    def global_top_k(self, _, rows):
+        for ratio, stars, forks, repo in heapq.nlargest(self.options.top_k, rows):
+            yield repo, (round(ratio, 2), stars, forks)
+
+
+if __name__ == '__main__':
+    StarForkRatio.run()
+
+--- E:\ECE516\ece516-final-proj\MapReduce\queries\top_repos.py ---
+"""Top K most active repositories by event count (multi-stage top-K).
+
+Step 1 counts events per repo. Step 2 finds the global top K.
+On Hadoop these run as two chained jobs, with step 1's output written to
+HDFS and read back as step 2's input.
+"""
+import heapq
+import json
+
+from mrjob.job import MRJob
+from mrjob.step import MRStep
+
+
+class TopRepos(MRJob):
+
+    def configure_args(self):
+        super().configure_args()
+        self.add_passthru_arg('--top-k', type=int, default=10)
+
+    def steps(self):
+        return [
+            MRStep(mapper=self.mapper_repo,
+                   combiner=self.sum_counts,
+                   reducer=self.reducer_repo_totals),
+            MRStep(combiner=self.local_top_k,
+                   reducer=self.global_top_k),
+        ]
+
+    # Step 1: count events per repo
+
+    def mapper_repo(self, _, line):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            self.increment_counter('errors', 'bad_json', 1)
+            return
+        repo = (event.get('repo') or {}).get('name')
+        if repo:
+            yield repo, 1
+
+    def sum_counts(self, repo, counts):
+        yield repo, sum(counts)
+
+    def reducer_repo_totals(self, repo, counts):
+        # A single key routes every repo total to one reducer in step 2.
+        yield None, (sum(counts), repo)
+
+    # Step 2: global top K
+
+    def local_top_k(self, _, count_repo_pairs):
+        # Each mapper only forwards its own top K, so the final reducer
+        # sees at most K * num_mappers records instead of every repo.
+        for pair in heapq.nlargest(self.options.top_k, count_repo_pairs):
+            yield None, pair
+
+    def global_top_k(self, _, count_repo_pairs):
+        for count, repo in heapq.nlargest(self.options.top_k, count_repo_pairs):
+            yield repo, count
+
+
+if __name__ == '__main__':
+    TopRepos.run()
+
+--- E:\ECE516\ece516-final-proj\MapReduce\queries\__init__.py ---
+
+--- E:\ECE516\ece516-final-proj\spark_rdd\config.py ---
+from pathlib import Path
+
+DATA_DIR = Path(__file__).resolve().parent.parent / 'data'
+GRANULARITIES = ('hourly', 'daily', 'weekly')
+
+
+def input_files(granularity):
+    if granularity not in GRANULARITIES:
+        raise ValueError(f'granularity must be one of {GRANULARITIES}')
+    return sorted(str(p) for p in (DATA_DIR / granularity).glob('*.json.gz'))
+
+--- E:\ECE516\ece516-final-proj\spark_rdd\run_query.py ---
+"""Run a Spark RDD query over one data/ granularity folder.
+
+Usage: python spark_rdd/run_query.py event_type_counts --granularity daily
+       python spark_rdd/run_query.py top_repos --top-k 10
+       python spark_rdd/run_query.py star_fork_ratio --min-activity 3
+"""
+import argparse
+import sys
+
+from pyspark import SparkConf, SparkContext
+
+from config import GRANULARITIES, input_files
+from queries import event_type_counts, star_fork_ratio, top_repos
+
+QUERIES = {
+    'event_type_counts': event_type_counts,
+    'top_repos': top_repos,
+    'star_fork_ratio': star_fork_ratio,
+}
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--granularity', choices=GRANULARITIES, default='hourly', help='choose: hourly, daily, weekly')
+    common.add_argument('--master', default='local[*]', help='Spark master: local[*], local[4], yarn, ...')
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest='query', required=True)
+    for name, query in QUERIES.items():
+        query.add_args(subparsers.add_parser(name, parents=[common]))
+    args = parser.parse_args()
+
+    files = input_files(args.granularity)
+    if not files:
+        sys.exit(f'No .json.gz files found in data/{args.granularity}/')
+
+    conf = SparkConf().setMaster(args.master).setAppName(args.query)
+    sc = SparkContext(conf=conf)
+    sc.setLogLevel('ERROR')
+    # Ship the queries package to the executors (needed on a cluster).
+    sc.addPyFile(str(_queries_zip()))
+    try:
+        lines = sc.textFile(','.join(files))
+        results = QUERIES[args.query].run(sc, lines, args)
+    finally:
+        sc.stop()
+
+    for key, value in sorted(results, key=lambda kv: kv[1], reverse=True):
+        print(f'{key}\t{value}')
+
+
+def _queries_zip():
+    import shutil
+    import tempfile
+    from pathlib import Path
+
+    here = Path(__file__).resolve().parent
+    out = Path(tempfile.mkdtemp()) / 'queries'
+    return shutil.make_archive(str(out), 'zip', root_dir=here, base_dir='queries')
+
+
+if __name__ == '__main__':
+    main()
+
+--- E:\ECE516\ece516-final-proj\spark_rdd\queries\event_type_counts.py ---
+"""Count GH Archive events by type (PushEvent, WatchEvent, ForkEvent, ...).
+
+Spark RDD version of MapReduce/queries/event_type_counts.py.
+reduceByKey combines on each partition before the shuffle, like a combiner.
+"""
+from operator import add
+
+from queries import parse_events
+
+
+def add_args(parser):
+    pass
+
+
+def run(sc, lines, args):
+    counts = (parse_events(lines)
+              .map(lambda e: (e.get('type', 'UNKNOWN'), 1))
+              .reduceByKey(add))
+    return counts.collect()
+
+--- E:\ECE516\ece516-final-proj\spark_rdd\queries\star_fork_ratio.py ---
+"""Rank repos by stars per fork (join).
+
+Spark RDD version of MapReduce/queries/star_fork_ratio.py.
+Builds stars(repo, n) and forks(repo, n) as two separate RDDs, then joins
+them on repo. RDD.join is an inner, shuffle-based join (the Spark equivalent
+of a reduce-side join), so a repo needs at least one star and one fork.
+"""
+from operator import add
+
+from queries import parse_events
+
+
+def add_args(parser):
+    parser.add_argument('--top-k', type=int, default=10)
+    parser.add_argument('--min-activity', type=int, default=3,
+                        help='minimum stars + forks for a repo to be ranked')
+
+
+def count_per_repo(events, event_type):
+    return (events
+            .filter(lambda e: e.get('type') == event_type)
+            .map(lambda e: (e.get('repo') or {}).get('name'))
+            .filter(bool)
+            .map(lambda repo: (repo, 1))
+            .reduceByKey(add))
+
+
+def run(sc, lines, args):
+    # Both relations read the same events, so keep them in memory
+    # instead of re-reading and re-parsing the input twice.
+    events = (parse_events(lines)
+              .filter(lambda e: e.get('type') in ('WatchEvent', 'ForkEvent'))
+              .cache())
+
+    stars = count_per_repo(events, 'WatchEvent')
+    forks = count_per_repo(events, 'ForkEvent')
+
+    min_activity = args.min_activity
+    ranked = (stars.join(forks)  # (repo, (stars, forks))
+              .filter(lambda kv: sum(kv[1]) >= min_activity)
+              .map(lambda kv: (kv[1][0] / kv[1][1], kv[1][0], kv[1][1], kv[0])))
+
+    # Ratio first, ties broken by more stars, as in the MapReduce version.
+    top = ranked.top(args.top_k)
+    return [(repo, (round(ratio, 2), s, f)) for ratio, s, f, repo in top]
+
+--- E:\ECE516\ece516-final-proj\spark_rdd\queries\top_repos.py ---
+"""Top K most active repositories by event count (multi-stage top-K).
+
+Spark RDD version of MapReduce/queries/top_repos.py.
+Stage 1 (reduceByKey) counts events per repo. Stage 2 (top) keeps each
+partition's top K and merges them on the driver. Unlike the chained Hadoop
+jobs, the per-repo counts never get written to HDFS between the stages.
+"""
+from operator import add
+
+from queries import parse_events
+
+
+def add_args(parser):
+    parser.add_argument('--top-k', type=int, default=10)
+
+
+def run(sc, lines, args):
+    repo_counts = (parse_events(lines)
+                   .map(lambda e: (e.get('repo') or {}).get('name'))
+                   .filter(bool)
+                   .map(lambda repo: (repo, 1))
+                   .reduceByKey(add))
+    # Same ordering as the MapReduce version: count, then repo name, descending.
+    return repo_counts.top(args.top_k, key=lambda kv: (kv[1], kv[0]))
+
+--- E:\ECE516\ece516-final-proj\spark_rdd\queries\__init__.py ---
+import json
+
+
+def parse_events(lines):
+    """Parse JSON lines into event dicts, skipping lines that aren't valid JSON."""
+    def parse(line):
+        try:
+            return [json.loads(line)]
+        except ValueError:
+            return []
+    return lines.flatMap(parse)
+
+--- E:\ECE516\ece516-final-proj\spark_sql\config.py ---
+from pathlib import Path
+
+DATA_DIR = Path(__file__).resolve().parent.parent / 'data'
+GRANULARITIES = ('hourly', 'daily', 'weekly')
+
+
+def input_files(granularity):
+    if granularity not in GRANULARITIES:
+        raise ValueError(f'granularity must be one of {GRANULARITIES}')
+    return sorted(str(p) for p in (DATA_DIR / granularity).glob('*.json.gz'))
+
+--- E:\ECE516\ece516-final-proj\spark_sql\run_query.py ---
+"""Run a Spark SQL query over one data/ granularity folder.
+
+Usage: python spark_sql/run_query.py event_type_counts --granularity daily
+       python spark_sql/run_query.py top_repos --top-k 10
+       python spark_sql/run_query.py star_fork_ratio --min-activity 3
+"""
+import argparse
+import sys
+
+from pyspark.sql import SparkSession
+
+from config import GRANULARITIES, input_files
+from queries import event_type_counts, load_events, star_fork_ratio, top_repos
+
+QUERIES = {
+    'event_type_counts': event_type_counts,
+    'top_repos': top_repos,
+    'star_fork_ratio': star_fork_ratio,
+}
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument('--granularity', choices=GRANULARITIES, default='hourly', help='choose: hourly, daily, weekly')
+    common.add_argument('--master', default='local[*]', help="Spark master: 'local[*]', 'local[4]', yarn, ... (quote it in zsh)")
+
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest='query', required=True)
+    for name, query in QUERIES.items():
+        query.add_args(subparsers.add_parser(name, parents=[common]))
+    args = parser.parse_args()
+
+    files = input_files(args.granularity)
+    if not files:
+        sys.exit(f'No .json.gz files found in data/{args.granularity}/')
+
+    spark = SparkSession.builder.master(args.master).appName(args.query).getOrCreate()
+    spark.sparkContext.setLogLevel('ERROR')
+    try:
+        load_events(spark, files)
+        results = QUERIES[args.query].run(spark, args)
+    finally:
+        spark.stop()
+
+    for key, value in sorted(results, key=lambda kv: kv[1], reverse=True):
+        print(f'{key}\t{value}')
+
+
+if __name__ == '__main__':
+    main()
+
+--- E:\ECE516\ece516-final-proj\spark_sql\queries\event_type_counts.py ---
+"""Count GH Archive events by type (PushEvent, WatchEvent, ForkEvent, ...).
+
+Spark SQL version of MapReduce/queries/event_type_counts.py.
+"""
+
+QUERY = """
+SELECT COALESCE(type, 'UNKNOWN') AS type,
+       COUNT(*)                  AS events
+FROM events
+GROUP BY COALESCE(type, 'UNKNOWN')
+"""
+
+
+def add_args(parser):
+    pass
+
+
+def run(spark, args):
+    return [(row.type, row.events) for row in spark.sql(QUERY).collect()]
+
+--- E:\ECE516\ece516-final-proj\spark_sql\queries\star_fork_ratio.py ---
+"""Rank repos by stars per fork (join).
+
+Spark SQL version of MapReduce/queries/star_fork_ratio.py.
+`stars` and `forks` are built as two separate relations and inner-joined on
+repo, so a repo needs at least one star and one fork. For large inputs Spark
+runs this as a sort-merge join (a shuffle, like a reduce-side join); for
+small ones it may broadcast the smaller side instead.
+"""
+
+QUERY = """
+WITH stars AS (
+    SELECT repo.name AS repo, COUNT(*) AS stars
+    FROM events
+    WHERE type = 'WatchEvent' AND repo.name IS NOT NULL
+    GROUP BY repo.name
+),
+forks AS (
+    SELECT repo.name AS repo, COUNT(*) AS forks
+    FROM events
+    WHERE type = 'ForkEvent' AND repo.name IS NOT NULL
+    GROUP BY repo.name
+)
+SELECT repo,
+       stars / forks AS ratio,
+       stars,
+       forks
+FROM stars
+JOIN forks USING (repo)
+WHERE stars + forks >= {min_activity}
+ORDER BY ratio DESC, stars DESC, repo DESC
+LIMIT {top_k}
+"""
+
+
+def add_args(parser):
+    parser.add_argument('--top-k', type=int, default=10)
+    parser.add_argument('--min-activity', type=int, default=3,
+                        help='minimum stars + forks for a repo to be ranked')
+
+
+def run(spark, args):
+    query = QUERY.format(top_k=int(args.top_k), min_activity=int(args.min_activity))
+    return [(row.repo, (round(row.ratio, 2), row.stars, row.forks))
+            for row in spark.sql(query).collect()]
+
+--- E:\ECE516\ece516-final-proj\spark_sql\queries\top_repos.py ---
+"""Top K most active repositories by event count (multi-stage top-K).
+
+Spark SQL version of MapReduce/queries/top_repos.py.
+Spark plans ORDER BY ... LIMIT k as a "TakeOrderedAndProject": each partition
+keeps its own top K and the results are merged, the same two stages as the
+MapReduce version, without writing the per-repo counts to disk in between.
+"""
+
+QUERY = """
+SELECT repo.name AS repo,
+       COUNT(*)  AS events
+FROM events
+WHERE repo.name IS NOT NULL
+GROUP BY repo.name
+ORDER BY events DESC, repo DESC
+LIMIT {top_k}
+"""
+
+
+def add_args(parser):
+    parser.add_argument('--top-k', type=int, default=10)
+
+
+def run(spark, args):
+    rows = spark.sql(QUERY.format(top_k=int(args.top_k))).collect()
+    return [(row.repo, row.events) for row in rows]
+
+--- E:\ECE516\ece516-final-proj\spark_sql\queries\__init__.py ---
+from pyspark.sql.types import StringType, StructField, StructType
+
+# Only the fields the queries use. Giving Spark the schema skips the extra
+# pass over the data it would otherwise make to infer one, and avoids
+# parsing the large, irregular `payload` objects at all.
+EVENT_SCHEMA = StructType([
+    StructField('type', StringType()),
+    StructField('repo', StructType([StructField('name', StringType())])),
+])
+
+
+def load_events(spark, files):
+    """Read the JSON-lines files and register them as the `events` SQL view."""
+    events = (spark.read
+              .schema(EVENT_SCHEMA)
+              .option('mode', 'DROPMALFORMED')  # skip lines that aren't valid JSON
+              .json(files))
+    events.createOrReplaceTempView('events')
+
+
+==================================================
+PYTHON REQUIREMENTS
+==================================================
+mrjob==0.7.4
+pyspark==4.3.0
+
+
+==================================================
+README
+==================================================
+To set up the project on a new machine: 
+
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+
+
+To downlad GH archive data, run the following command in your terminal (make sure each command is run in the appropriate
+directory data/hourly, data/daily, data/weekly):
+
+Single hour (/hourly): curl -o 2015-01-01-15.json.gz https://data.gharchive.org/2015-01-01-15.json.gz   
+
+24 hours (/daily): 
+for i in {0..23}; do
+  curl -o "2015-01-01-$(printf '%02d' $i).json.gz" "https://data.gharchive.org/2015-01-01-$(printf '%02d' $i).json.gz"
+done   
+
+A week (/weekly): 
+for d in {01..7}; do
+  for h in {0..23}; do
+    curl -o "2015-01-${d}-${h}.json.gz" "https://data.gharchive.org/2015-01-${d}-${h}.json.gz"
+  done
+done   
+
+
+==================================================
+DOCKER CONFIGURATION
+==================================================
+
+# Obtain a consistent Java 21 runtime.
+FROM eclipse-temurin:21-jdk-jammy AS java
+
+# Python application runtime.
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    JAVA_HOME=/opt/java/openjdk \
+    PATH="/opt/java/openjdk/bin:${PATH}"
+
+# Copy Java from the Temurin image.
+COPY --from=java /opt/java/openjdk /opt/java/openjdk
+
+# Install runtime utilities.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        procps \
+        curl \
+        ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Install pinned Python dependencies.
+COPY requirements.txt .
+
+RUN python -m pip install --no-cache-dir --upgrade pip && \
+    python -m pip install --no-cache-dir -r requirements.txt
+
+# Create an unprivileged application user.
+RUN groupadd --system app && \
+    useradd --system --gid app --create-home app && \
+    mkdir -p /app/data && \
+    chown -R app:app /app
+
+COPY --chown=app:app . .
+
+USER app
+
+EXPOSE 8000
+
+CMD ["python", "--version"]
+services:
+  benchmark:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ece516-benchmark:local
+    container_name: ece516-benchmark
+    init: true
+    working_dir: /app
+    environment:
+      APP_ENV: ${APP_ENV:-local}
+      DATA_DIR: /app/data
+      SPARK_MASTER: ${SPARK_MASTER:-local[*]}
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.env
+.env.*
+!.env.example
+data/
+
+
+==================================================
+DATA AND RESULTS DIRECTORIES
+==================================================
+
+FullName                                          Mode   Length
+--------                                          ----   ------
+E:\ECE516\ece516-final-proj\data\preprocessing.py -a----    263
+
+
+
+
+==================================================
+PYTHON ENVIRONMENT
+==================================================
+Python 3.11.3
+mrjob==0.7.4
+py4j==0.10.9.9
+pyspark==4.3.0
+PyYAML==6.0.4
+No broken requirements found.
+PySpark: 4.3.0
+mrjob: 0.7.4
+
+
+==================================================
+NODE AND NPM
+==================================================
+v22.19.0
+11.11.0
+https://registry.npmjs.org/
+
+
+==================================================
+DOCKER ENVIRONMENT
+==================================================
+Client:
+ Version:           27.4.0
+ API version:       1.47
+ Go version:        go1.22.10
+ Git commit:        bde2b89
+ Built:             Sat Dec  7 10:40:21 2024
+ OS/Arch:           windows/amd64
+ Context:           desktop-linux
+docker : request returned Internal Server Error for API route and version http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.47/version, check if the server supports the requested API version
+At line:91 char:5
++     docker version
++     ~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (request returne...ted API version:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Docker Compose version v2.31.0-desktop.2
+Client:
+ Version:    27.4.0
+ Context:    desktop-linux
+ Debug Mode: false
+ Plugins:
+  ai: Ask Gordon - Docker Agent (Docker Inc.)
+    Version:  v0.5.1
+    Path:     C:\Program Files\Docker\cli-plugins\docker-ai.exe
+  buildx: Docker Buildx (Docker Inc.)
+    Version:  v0.19.2-desktop.1
+    Path:     C:\Program Files\Docker\cli-plugins\docker-buildx.exe
+  compose: Docker Compose (Docker Inc.)
+    Version:  v2.31.0-desktop.2
+    Path:     C:\Program Files\Docker\cli-plugins\docker-compose.exe
+  debug: Get a shell into any image or container (Docker Inc.)
+    Version:  0.0.37
+    Path:     C:\Program Files\Docker\cli-plugins\docker-debug.exe
+  desktop: Docker Desktop commands (Beta) (Docker Inc.)
+    Version:  v0.1.0
+    Path:     C:\Program Files\Docker\cli-plugins\docker-desktop.exe
+  dev: Docker Dev Environments (Docker Inc.)
+    Version:  v0.1.2
+    Path:     C:\Program Files\Docker\cli-plugins\docker-dev.exe
+  extension: Manages Docker extensions (Docker Inc.)
+    Version:  v0.2.27
+    Path:     C:\Program Files\Docker\cli-plugins\docker-extension.exe
+  feedback: Provide feedback, right in your terminal! (Docker Inc.)
+    Version:  v1.0.5
+    Path:     C:\Program Files\Docker\cli-plugins\docker-feedback.exe
+  init: Creates Docker-related starter files for your project (Docker Inc.)
+    Version:  v1.4.0
+    Path:     C:\Program Files\Docker\cli-plugins\docker-init.exe
+  sbom: View the packaged-based Software Bill Of Materials (SBOM) for an image (Anchore Inc.)
+    Version:  0.6.0
+    Path:     C:\Program Files\Docker\cli-plugins\docker-sbom.exe
+  scout: Docker Scout (Docker Inc.)
+    Version:  v1.15.1
+    Path:     C:\Program Files\Docker\cli-plugins\docker-scout.exe
+
+Server:
+docker : ERROR: request returned Internal Server Error for API route and version http://%2F%2F.%2Fpipe%2FdockerDesktopLinuxEngine/v1.47/info, check if the server supports the requested API version
+At line:93 char:5
++     docker info
++     ~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (ERROR: request ...ted API version:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+errors pretty printing info
+
+
+==================================================
+AVAILABLE DISK SPACE
+==================================================
+
+Name FreeGB UsedGB
+---- ------ ------
+C      6.14  92.99
+D     11.76  88.24
+E     26.27  73.73
+F     67.94 108.06
+
+
+
+
+==================================================
+SYSTEM RESOURCES
+==================================================
+
+
+NumberOfLogicalProcessors : 16
+RAM_GB                    : 15.35
+
+
+
+
+
+==================================================
+COMMON PORT AVAILABILITY
+==================================================
+Port 3000 : AVAILABLE
+Port 5173 : AVAILABLE
+Port 5432 : IN USE
+Port 8000 : AVAILABLE
+Port 8080 : AVAILABLE
+Port 8081 : AVAILABLE
+Port 4040 : AVAILABLE
+

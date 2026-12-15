@@ -1,10 +1,26 @@
+import os
 from pathlib import Path
 
-DATA_DIR = Path(__file__).resolve().parent.parent / 'data'
-GRANULARITIES = ('hourly', 'daily', 'weekly')
+DEFAULT_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+
+DATA_DIR = Path(
+    os.environ.get("DATA_DIR", str(DEFAULT_DATA_DIR))
+).resolve()
+
+GRANULARITIES = ("hourly", "daily", "weekly")
 
 
 def input_files(granularity):
     if granularity not in GRANULARITIES:
-        raise ValueError(f'granularity must be one of {GRANULARITIES}')
-    return sorted(str(p) for p in (DATA_DIR / granularity).glob('*.json.gz'))
+        raise ValueError(
+            f"Invalid granularity: {granularity}. "
+            f"Expected one of {GRANULARITIES}."
+        )
+
+    directory = DATA_DIR / granularity
+
+    return sorted(
+        str(path)
+        for path in directory.glob("*.json.gz")
+        if path.is_file()
+    )

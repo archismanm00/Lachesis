@@ -3,3 +3,38 @@ data/*/*.json.gz
 __pycache__/
 
 .venv/
+.env
+.env.*
+!.env.example
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node dependencies and builds
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Local datasets and benchmark artifacts
+data/
+results/
+backups/
+*.db
+*.sqlite
+*.sqlite3
+
+# Local logs and temporary files
+*.log
+.DS_Store
+Thumbs.db
